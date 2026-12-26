@@ -21,21 +21,31 @@ let currentMonth = _initToday.getMonth(); // Current month (0-based)
 let prayerData = {};
 let selectedDate = null;
 
-// === Cloud Sync State & Constants ===
-const STORAGE_PWD_KEY = "qaza_namaz_sync_pwd_v5";
-const CLOUD_SYNC_RELAY = "https://ntfy.sh";
-let syncPassword = localStorage.getItem(STORAGE_PWD_KEY) || "";
+// === Cloud Sync State (GitHub Gist) ===
+const TOKEN_KEY = "qaza_github_token";
+const GIST_ID_KEY = "qaza_gist_id";
+const PENDING_KEY = "qaza_sync_pending";
+const GIST_FILE = "qaza-namaz-data.json";
+let githubToken = localStorage.getItem(TOKEN_KEY) || "";
+let gistId = localStorage.getItem(GIST_ID_KEY) || "";
+// Changes not yet uploaded: single days, or "all" after Import / Clear
+let pending = JSON.parse(localStorage.getItem(PENDING_KEY) || '{"all":0,"days":{}}');
 let autoPushTimer = null;
-let pullingFromCloud = false;
+let syncQueue = Promise.resolve();
 
 // === LocalStorage Functions ===
-function saveToLocalStorage() {
+function storeLocal() {
     localStorage.setItem('prayerData', JSON.stringify(prayerData));
-    if (!pullingFromCloud && syncPassword && syncPassword.trim().length >= 4) {
+    localStorage.setItem(PENDING_KEY, JSON.stringify(pending));
+}
+// Pass the changed date, or nothing if the whole record was replaced
+function saveToLocalStorage(date) {
+    if (date) pending.days[date] = Math.random();
+    else pending = { all: Math.random(), days: {} };
+    storeLocal();
+    if (githubToken && gistId) {
         clearTimeout(autoPushTimer);
-        autoPushTimer = setTimeout(() => {
-            syncWithPasswordCloud("push", false);
-        }, 1200);
+        autoPushTimer = setTimeout(() => syncGist("auto"), 1500);
     }
 }
 function loadFromLocalStorage() {
@@ -52,6 +62,7 @@ document.addEventListener('DOMContentLoaded', () => {
     updateCurrentDate();
     renderCalendar();
     updateStatistics();
+    if (githubToken && gistId) syncGist("auto"); // fetch other devices' changes
 });
 
 function updateCurrentDate() {
@@ -166,7 +177,7 @@ function openModal(dateString) {
 
                 if (!prayerData[selectedDate]) prayerData[selectedDate] = {};
                 prayerData[selectedDate][key] = status;
-                saveToLocalStorage();
+                saveToLocalStorage(selectedDate);
                 updateStatistics();
             };
             div.appendChild(btn);
@@ -197,7 +208,8 @@ function markAll(status) {
     for (const prayer of appData.prayerNames) {
         prayerData[selectedDate][prayer.toLowerCase()] = status;
     }
-    saveToLocalStorage();
+    saveToLocalStorage(selectedDate);
+    updateStatistics();
     openModal(selectedDate);
 }
 
@@ -302,215 +314,148 @@ function clearAllData() {
     }
 }
 
-// =========================================================================
-// COMPACT CLOUD SYNC v5 (packTransactions / unpackTransactions + >4KB
-// Attachment Reader + Case-Insensitive & Legacy Password Channel Fallback
-// + Prefix-Aware SHA-256 Duplicate Detection)
-// =========================================================================
+// === GitHub Gist Sync ===
 const STATUS_TO_CODE = { unmarked: "u", ontime: "o", missed: "m", qaza: "q" };
 const CODE_TO_STATUS = { u: "unmarked", o: "ontime", m: "missed", q: "qaza" };
 
 function refreshSyncButton() {
-    const lbl = document.getElementById("syncOpenBtnLabel");
-    if (lbl) lbl.textContent = syncPassword ? "Password Synced" : "Set Sync Password";
+    document.getElementById("syncOpenBtnLabel").textContent = githubToken && gistId ? "Gist Sync On" : "Set Up Gist Sync";
 }
 
 function openSyncModal() {
-    const input = document.getElementById("syncPasswordInput");
-    if (input) input.value = syncPassword;
-    const modal = document.getElementById("syncModal");
-    if (modal) modal.style.display = "flex";
+    document.getElementById("githubTokenInput").value = githubToken;
+    document.getElementById("syncModal").style.display = "flex";
 }
 
 function closeSyncModal() {
-    const modal = document.getElementById("syncModal");
-    if (modal) modal.style.display = "none";
+    document.getElementById("syncModal").style.display = "none";
 }
 
-function onSyncPasswordInput(val) {
-    syncPassword = val;
-    localStorage.setItem(STORAGE_PWD_KEY, syncPassword);
+function onTokenInput(val) {
+    githubToken = val.trim();
+    gistId = ""; // a different token may belong to a different account
+    localStorage.setItem(TOKEN_KEY, githubToken);
+    localStorage.removeItem(GIST_ID_KEY);
     refreshSyncButton();
 }
 
 function setSyncStatus(status, msg) {
     const el = document.getElementById("syncStatusMsg");
-    if (!el) return;
-    if (status === "idle" || !msg) {
-        el.style.display = "none";
-        el.textContent = "";
-        return;
-    }
     el.style.display = "block";
     el.style.color = status === "error" ? "#dc3545" : status === "success" ? "#28a745" : "#007bff";
     el.textContent = msg;
 }
 
-// Case-Insensitive + Legacy Password Channel Fallback
-async function getPasswordHash(password, normalizeCase = false) {
-    const cleanPwd = normalizeCase ? password.trim().toLowerCase() : password.trim();
-    const msgUint8 = new TextEncoder().encode("qaza-namaz-salt-v5-" + cleanPwd);
-    const hashBuffer = await crypto.subtle.digest("SHA-256", msgUint8);
-    return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+async function github(path, method = "GET", body) {
+    const res = await fetch("https://api.github.com" + path, {
+        method,
+        cache: "no-store",
+        headers: { "Accept": "application/vnd.github+json", "Authorization": `Bearer ${githubToken}` },
+        body: body && JSON.stringify(body)
+    });
+    if (res.ok) return res.json();
+    const hints = { 401: "Token is wrong or expired.", 403: "Token lacks Gist permission, or rate limit reached.", 404: "Gist not found, or token lacks Gist permission." };
+    const err = new Error(hints[res.status] || `GitHub error (HTTP ${res.status})`);
+    err.status = res.status;
+    throw err;
 }
 
-// Prefix-Aware SHA-256 Duplicate Detection: matches both full 64-char hashes and compact 16-char synced hashes
-function checkDuplicate(candidate, hash = null, existingList = []) {
-    for (const tx of existingList) {
-        if (hash && tx.fileHash && (tx.fileHash === hash || hash.startsWith(tx.fileHash) || tx.fileHash.startsWith(hash))) {
-            return { isDup: true, reason: "Already in Portfolio (Exact Hash Match)" };
-        }
-        if (candidate && candidate.date && tx.date === candidate.date) {
-            return { isDup: true, reason: `Duplicate Date Entry (${candidate.date})` };
-        }
+// Find this app's gist on the account, so other devices need only the token
+async function findGistId() {
+    for (let page = 1; page <= 10; page++) {
+        const list = await github(`/gists?per_page=100&page=${page}`);
+        const match = list.find(g => !g.public && g.files[GIST_FILE]);
+        if (match) return match.id;
+        if (list.length < 100) break;
     }
-    return { isDup: false, reason: null };
+    return "";
 }
 
-// Compact Cloud Sync Serializer: Compresses prayer records into tiny [date, "oomqu", 16-char-hash] tuples
-// so 60+ records stay well under ntfy.sh's 4 KB inline message limit
-function packTransactions(dataObj) {
-    if (!dataObj || typeof dataObj !== "object") return [];
-    const packed = [];
-    for (const [dateStr, prayers] of Object.entries(dataObj)) {
-        if (!prayers || typeof prayers !== "object") continue;
-        const codes = appData.prayerNames.map(p => {
-            const st = prayers[p.toLowerCase()] || "unmarked";
-            return STATUS_TO_CODE[st] || "u";
-        }).join("");
-        if (codes === "uuuuu") continue; // Skip completely unmarked days to save space
-        const row = [dateStr, codes];
-        if (prayers.fileHash) row.push(String(prayers.fileHash).slice(0, 16));
-        packed.push(row);
-    }
-    return packed;
+function packData(data) {
+    return Object.entries(data).map(([date, day]) =>
+        [date, appData.prayerNames.map(p => STATUS_TO_CODE[day[p.toLowerCase()]] || "u").join("")]
+    ).filter(row => row[1] !== "uuuuu");
 }
 
-function unpackTransactions(packed) {
-    if (!packed) return {};
-    // If already an object map of dates -> prayer statuses
-    if (!Array.isArray(packed) && typeof packed === "object") {
-        return packed;
-    }
-    const restored = {};
-    for (const row of packed) {
-        if (!Array.isArray(row) || row.length < 2) continue;
-        const [dateStr, codes, shortHash] = row;
-        const dayObj = {};
-        appData.prayerNames.forEach((p, idx) => {
-            const ch = (codes || "")[idx] || "u";
-            dayObj[p.toLowerCase()] = CODE_TO_STATUS[ch] || "unmarked";
+function unpackData(rows) {
+    const data = {};
+    for (const [date, codes] of rows) {
+        data[date] = {};
+        appData.prayerNames.forEach((p, i) => {
+            data[date][p.toLowerCase()] = CODE_TO_STATUS[codes[i]] || "unmarked";
         });
-        if (shortHash) dayObj.fileHash = shortHash;
-        restored[dateStr] = dayObj;
     }
-    return restored;
+    return data;
 }
 
-// Cloud Push & Pull with Automatic >4 KB Attachment Reader & Dual Channel Fallback
-async function syncWithPasswordCloud(mode = "push", showAlert = true) {
-    if (!syncPassword || syncPassword.trim().length < 4) {
-        if (showAlert) {
-            setSyncStatus("error", "Please enter a password of at least 4 characters.");
-        }
-        return;
+// Cloud record with this device's not-yet-uploaded changes on top
+function mergePending(remote) {
+    if (pending.all) return { ...prayerData };
+    const merged = { ...remote };
+    for (const date in pending.days) {
+        if (prayerData[date]) merged[date] = prayerData[date];
     }
+    return merged;
+}
 
-    setSyncStatus("syncing", mode === "push" ? "Uploading prayer records to cloud..." : "Downloading prayer records from cloud...");
+// mode: "push" (button), "pull" (button) or "auto"
+function syncGist(mode) {
+    syncQueue = syncQueue.then(() => runSync(mode));
+    return syncQueue;
+}
 
+async function runSync(mode) {
+    if (!githubToken) return setSyncStatus("error", "Paste your GitHub token first.");
+    setSyncStatus("syncing", "Syncing with GitHub Gist...");
     try {
-        const normKey = await getPasswordHash(syncPassword, true);
-        const exactKey = await getPasswordHash(syncPassword, false);
-        const primaryTopic = `qaza_sync_bin_${normKey}`;
-        const legacyTopic = `qaza_sync_bin_${exactKey}`;
+        const id = gistId || await findGistId();
+        if (!id && mode !== "push") throw new Error("No cloud data yet. Click 'Save & Push' on your main device first.");
 
-        if (mode === "push") {
-            const packedRows = packTransactions(prayerData);
-            const compactPacket = JSON.stringify({
-                u: new Date().toISOString(),
-                p: packedRows
-            });
+        // First link by Pull: an earlier Import or Clear must not overwrite the cloud
+        if (mode === "pull" && !gistId) pending.all = 0;
 
-            const res = await fetch(`${CLOUD_SYNC_RELAY}/${primaryTopic}`, {
-                method: "POST",
-                headers: { "Title": "Qaza Namaz Tracker Sync" },
-                body: compactPacket
-            });
-
-            if (primaryTopic !== legacyTopic) {
-                fetch(`${CLOUD_SYNC_RELAY}/${legacyTopic}`, { method: "POST", body: compactPacket }).catch(() => {});
-            }
-
-            if (!res.ok) throw new Error(`Cloud Push Failed (HTTP ${res.status})`);
-
-            setSyncStatus("success", `✓ Pushed ${packedRows.length} tracked days to Cloud! Now click "Pull from Cloud" on your other device.`);
-        } else {
-            // Automatic >4 KB Attachment Reader + Inline Message Reader
-            const fetchFromTopic = async (topic) => {
-                const res = await fetch(`${CLOUD_SYNC_RELAY}/${topic}/json?poll=1&since=all`, {
-                    method: "GET",
-                    cache: "no-store"
-                });
-                if (!res.ok) return null;
-                const rawLines = (await res.text()).trim();
-                if (!rawLines) return null;
-
-                const lines = rawLines.split("\n").filter(Boolean);
-                for (let i = lines.length - 1; i >= 0; i--) {
-                    try {
-                        const event = JSON.parse(lines[i]);
-                        if (event.event !== "message") continue;
-
-                        let parsedMsg = null;
-                        // Case A: Standard inline message (<4 KB)
-                        if (event.message && event.message.trim().startsWith("{")) {
-                            parsedMsg = JSON.parse(event.message);
-                        }
-                        // Case B: Payload >4 KB converted by ntfy.sh into an attachment
-                        else if (event.attachment && event.attachment.url) {
-                            const attRes = await fetch(event.attachment.url, { cache: "no-store" });
-                            if (attRes.ok) parsedMsg = await attRes.json();
-                        }
-
-                        if (parsedMsg) {
-                            if (Array.isArray(parsedMsg.p)) return unpackTransactions(parsedMsg.p);
-                            if (parsedMsg.prayerData && typeof parsedMsg.prayerData === "object") return parsedMsg.prayerData;
-                            if (parsedMsg.blobUrl) {
-                                const blobRes = await fetch(parsedMsg.blobUrl, { headers: { "Accept": "application/json" } });
-                                if (blobRes.ok) {
-                                    const blobJson = await blobRes.json();
-                                    if (blobJson && blobJson.prayerData) return blobJson.prayerData;
-                                }
-                            }
-                        }
-                    } catch (_) {}
-                }
-                return null;
-            };
-
-            let pulledData = await fetchFromTopic(primaryTopic);
-            if (!pulledData && primaryTopic !== legacyTopic) {
-                pulledData = await fetchFromTopic(legacyTopic);
-            }
-
-            if (!pulledData || typeof pulledData !== "object") {
-                throw new Error("No cloud data found for this password yet. Click 'Save & Push Sync' on your primary device first!");
-            }
-
-            prayerData = pulledData;
-            pullingFromCloud = true;
-            try {
-                saveToLocalStorage();
-            } finally {
-                pullingFromCloud = false;
-            }
-            renderCalendar();
-            updateStatistics();
-
-            const countDays = Object.keys(prayerData).length;
-            setSyncStatus("success", `✓ Pulled ${countDays} tracked days from Cloud!`);
+        let remote = {};
+        if (id) {
+            const file = (await github(`/gists/${id}`)).files[GIST_FILE];
+            if (!file) throw new Error("The gist has no data file.");
+            const text = file.truncated ? await (await fetch(file.raw_url)).text() : file.content;
+            remote = unpackData(JSON.parse(text).p);
         }
+        // The Push button uploads every day on this device
+        if (mode === "push") {
+            for (const date in prayerData) pending.days[date] = Math.random();
+        }
+
+        const sent = JSON.parse(JSON.stringify(pending));
+        const merged = mergePending(remote);
+        let newId = id;
+        if (!id || sent.all || Object.keys(sent.days).length) {
+            const files = { [GIST_FILE]: { content: JSON.stringify({ u: new Date().toISOString(), p: packData(merged) }) } };
+            const saved = id
+                ? await github(`/gists/${id}`, "PATCH", { files })
+                : await github("/gists", "POST", { description: "Qaza Namaz Tracker data", public: false, files });
+            newId = saved.id;
+        }
+
+        gistId = newId;
+        localStorage.setItem(GIST_ID_KEY, gistId);
+        // Keep anything edited while the upload was running
+        if (pending.all === sent.all) pending.all = 0;
+        for (const date in sent.days) {
+            if (pending.days[date] === sent.days[date]) delete pending.days[date];
+        }
+        prayerData = mergePending(merged);
+        storeLocal();
+        refreshSyncButton();
+        renderCalendar();
+        updateStatistics();
+        setSyncStatus("success", `✓ Synced ${packData(prayerData).length} tracked days.`);
     } catch (err) {
+        if (err.status === 404) {
+            gistId = "";
+            localStorage.removeItem(GIST_ID_KEY);
+            refreshSyncButton();
+        }
         setSyncStatus("error", err.message);
     }
 }
